@@ -124,11 +124,21 @@ def main():
             compile(text, filename, "exec")
         test_confirmed_episode(src[NEXT])
         test_player_fallback(src[PLAYER])
-        assert "else _NextProgress() if self._series_next_autoplay" in src[SOURCES] or "progressDialog = (_NextProgress() if self._series_next_autoplay" in src[SOURCES]
-        assert "else SourceProgress(json.loads(self.sysmeta)))" in src[SOURCES]
-        assert "elif select == '1':" in src[SOURCES]
-        assert "picked = choose_source(items, meta)" in src[SOURCES]
-        assert "if picked < 0:" in src[SOURCES]
+        # Execute manual selection rather than matching the old menu's formatting.
+        import sys, types, threading
+        from unittest.mock import Mock, patch
+        source_class=next(n for n in ast.parse(src[SOURCES]).body if isinstance(n,ast.ClassDef) and n.name=='sources')
+        manual=next(n for n in source_class.body if isinstance(n,ast.FunctionDef) and n.name=='_play_manual_sources')
+        namespace={'json':json,'control':Mock(),'log_utils':Mock()}
+        exec(compile(ast.fix_missing_locations(ast.Module(body=[manual],type_ignores=[])),'<manual-picker>','exec'),namespace)
+        picker=Mock(side_effect=[1,-1]);factory=Mock()
+        subject=types.SimpleNamespace(_cancelled=threading.Event(),sourcesDialog=Mock(return_value=None),_finish_manual_progress=Mock())
+        entries=[{'label':'first'},{'label':'chosen'}]
+        modules={'resources.lib.source_list_window':types.SimpleNamespace(choose_source=picker),'resources.lib.player':types.SimpleNamespace(player=factory)}
+        with patch.dict(sys.modules,modules):namespace['_play_manual_sources'](subject,entries,'Title',{'title':'Title'})
+        subject.sourcesDialog.assert_called_once_with(entries,start_at=1)
+        assert picker.call_count==2 and picker.call_args.kwargs['start_at']==1
+        factory.assert_not_called()  # No automatic next source in manual mode.
         assert "def choose_source(" in src[PICKER]
         assert "self.getControl(10).setImage(self.meta.get('fanart')" in src[PROGRESS]
         assert "self.getControl(11).setImage(initial)" in src[PROGRESS]
