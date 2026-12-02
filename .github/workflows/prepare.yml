@@ -12,6 +12,7 @@ on:
       - 'tools/build_overrides.py'
       - 'tools/prune_verified_releases.py'
       - 'tools/test_release_pipeline.py'
+      - 'tools/test_clean_payload.py'
       - 'tools/test_update_monitor.py'
       - 'tools/patch_hybrid_upnext_picker.py'
       - 'tools/test_hybrid_upnext_picker.py'
@@ -51,6 +52,8 @@ jobs:
         run: pip install Pillow cairosvg
       - name: Verify Kodi release safety with synthetic addon ZIPs
         run: python tools/test_release_pipeline.py
+      - name: Verify clean addon payloads and preserved licenses
+        run: python tools/test_clean_payload.py
       - name: Test automatic Nebelkind update watcher
         run: python tools/test_update_monitor.py
       - name: Import owner-uploaded Nebelkind package (if present)

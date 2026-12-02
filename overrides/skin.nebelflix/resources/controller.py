@@ -481,6 +481,8 @@ def play_tmdb_helper(item, close_detail=False):
         log('Opening Nebelflix Hybrid seasons: ' + item.get('Title', '') + ' [' + item.get('TMDB', '') + ']')
         return open_directory(path, close_detail=close_detail)
     params = {'info': 'play', 'tmdb_type': item['Type'], 'tmdb_id': item['TMDB']}
+    if 'Resume' in item:
+        params['resume_position'] = str(max(0,float(item.get('Resume') or 0)))
     if item.get('DBType') == 'episode':
         for key in ('Season', 'Episode'):
             if str(item.get(key, '')).isdigit():

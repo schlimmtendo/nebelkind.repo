@@ -45,6 +45,11 @@ def route(params):
             control.infoDialog('Dieser Titel ist noch nicht erschienen.',icon='INFO')
             return None
         meta.update(tmdb_id=ident, mediatype=kind)
+        if 'resume_position' in params:
+            try:
+                position=float(params['resume_position'])
+                if 0 <= position < float('inf'):meta['resume_position']=position
+            except (TypeError,ValueError):pass
         meta.setdefault('systitle', meta.get('title', ''))
         meta.setdefault('sysname', meta.get('title', ''))
         for key in ('season', 'episode'):

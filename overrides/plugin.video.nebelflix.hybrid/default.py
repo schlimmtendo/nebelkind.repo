@@ -3,6 +3,7 @@
 # edit 2026-08-09
 
 import sys, json
+import xbmcgui
 import time
 _entry_started=time.monotonic()
 
@@ -31,9 +32,6 @@ if params.get('info'):
 
 action = params.get('action')
 
-# xShip als aktiv markieren (fuer Precacher: erst starten wenn xShip geoeffnet wurde)
-import xbmcgui
-xbmcgui.Window(10000).setProperty('xship.active', '1')
 
 name = params.get('name')
 table = params.get('table')
@@ -111,17 +109,17 @@ elif action == 'clearCache':
     try:
         from resources.lib.requestHandler import cRequestHandler
         cRequestHandler('').clearCache()
-        control.infoDialog('HTML-Cache geleert', icon='INFO', time=2000)
+        from resources.lib import source_cache
+        import os
+        source_cache.clear(os.path.join(control.dataPath,'source-results'))
+        control.infoDialog('HTML- und Quellen-Cache geleert', icon='INFO', time=2000)
     except Exception as e:
         from resources.lib import log_utils
         log_utils.log('Cache leeren fehlgeschlagen: %s' % type(e).__name__, log_utils.LOGERROR)
         control.infoDialog('Cache konnte nicht geleert werden', icon='WARNING')
 
 elif action == 'importXshipAccounts':
-    from resources.lib.xship_accounts import import_accounts
-    import_accounts()
-    from resources.lib.indexers.navigator import navigator
-    navigator()._endDirectory()
+    control.infoDialog('Konten werden im Original-Add-on verwaltet.', icon='INFO')
 
 elif action == 'resetWatched':
     from resources.lib import hybrid_history
@@ -242,26 +240,14 @@ elif action == 'historyRemove':
         xbmc.log('[Nebelflix Hybrid] Entfernen aus Weiterschauen: ' + error, xbmc.LOGWARNING)
 
 elif action == 'movieScoutManager':
-    from resources.lib.movie_scout.bridge import manager
-    manager()
+    control.openSettings()
 
 elif action == 'resolverSettings':
     import resolveurl as resolver
     resolver.display_settings()
 
 elif action == 'domainCheck':
-    # Manueller Domain-Check. check_domains() hat eine 90-Min-Sperre (fuer den Service-
-    # Autocheck korrekt). Manuell soll er IMMER laufen -> Sperre durch Reset umgehen.
-    try:
-        control.busy()
-        control.setSetting('lastDomainCheck', '0')
-        import service
-        service.check_domains(manual=True)
-        control.idle()
-        control.infoDialog('Domain Check abgeschlossen', icon='INFO', time=3000)
-    except Exception:
-        control.idle()
-        control.infoDialog('Domain Check fehlgeschlagen', icon='WARNING', time=3000)
+    control.infoDialog('Domain-Verwaltung erfolgt im jeweiligen Original-Add-on.', icon='INFO')
 
 elif action == 'resolverUpdate':
     # Manueller ResolveURL-Update (zieht frischen Branch von Gujal00/ResolveURL).

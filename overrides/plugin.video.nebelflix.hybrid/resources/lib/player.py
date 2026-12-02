@@ -16,6 +16,17 @@ from urllib.parse import urlencode
 # eventuell zur späteren verwendung als meta
 #_params = dict(parse_qsl(sys.argv[2].replace('?',''))) if len(sys.argv) > 1 else dict()
 
+def resume_offset(meta, previous, legacy):
+    """An explicit zero means restart; never replace it with saved history."""
+    if 'resume_position' in meta:
+        try:
+            position=float(meta['resume_position'])
+            if 0 <= position < float('inf'):return str(position) if position else '0'
+        except (ValueError,TypeError):pass
+    if previous:return str(previous['position']) if not previous['completed'] else '0'
+    return legacy()
+
+
 class player(xbmc.Player):
     def __init__(self, *args, **kwargs):
         xbmc.Player.__init__(self, *args, **kwargs)
@@ -39,8 +50,9 @@ class player(xbmc.Player):
         self.isdebug = True if control.getSetting('status.debug') == 'true' else False
 
 
-    def run(self, title, url, meta, direct=False, cancel_start=None):
+    def run(self, title, url, meta, direct=False, cancel_start=None, startup_finished=None):
         import xbmc
+        self._startup_finished = startup_finished
         try:
             self.streamFinished = False
             self._startup_failed = False
@@ -80,8 +92,7 @@ class player(xbmc.Player):
                 previous = None
             # The unified history controls Resume. Legacy bookmarks are used
             # only for titles not yet present in the new history database.
-            self.offset = (str(previous['position']) if previous and not previous['completed']
-                           else '0' if previous else bookmarks().get(self.name))
+            self.offset = resume_offset(meta,previous,lambda:bookmarks().get(self.name))
 
             from glob import glob
             os.chdir(os.path.join(control.translatePath('special://database/')))
@@ -113,11 +124,11 @@ class player(xbmc.Player):
             # Header (url|User-Agent=...&Referer=...) zuerst abtrennen. maxsplit=1,
             # damit URLs mit mehreren | nicht crashen (Fix ggue 0.9er .split('|')).
             strhdr = None
-            if '|' in url:
+            if not url.startswith('plugin://') and '|' in url:
                 url, strhdr = url.split('|', 1)
             # HLS UND DASH komplett ueber InputStream Adaptive (wie 0.9er).
             # ISA-Auto-Install passiert beim Kodi-Start im service.py, nicht hier.
-            if ".m3u" in url or '.mpd' in url:
+            if not url.startswith('plugin://') and (".m3u" in url or '.mpd' in url):
                 item.setProperty("inputstream", "inputstream.adaptive")
                 item.setProperty('inputstream.adaptive.config', '{"ssl_verify_peer":false}')
                 if '.mpd' in url:
@@ -178,7 +189,17 @@ class player(xbmc.Player):
             self.onPlayBackError()
             xbmc.log('[Nebelkind Hybrid] Player beendet: '+type(exc).__name__,xbmc.LOGWARNING)
             return
+        finally:
+            self._finish_startup_ui()
 
+    def _finish_startup_ui(self):
+        callback = getattr(self, '_startup_finished', None)
+        self._startup_finished = None
+        if callable(callback):
+            try:
+                callback()
+            except Exception:
+                pass
 
     def _wait_for_start(self,monitor,timeout=30):
         deadline=time.monotonic()+timeout
@@ -211,7 +232,11 @@ class player(xbmc.Player):
     def keepPlaybackAlive(self):
         if self.isdebug: log_utils.log('Start - keepPlaybackAlive', log_utils.LOGINFO)
         monitor=xbmc.Monitor()
-        if not self._wait_for_start(monitor):return
+        try:
+            started = self._wait_for_start(monitor)
+        finally:
+            self._finish_startup_ui()
+        if not started: return
         idle_since=None
 
         if self.isPlayingVideo():
@@ -291,6 +316,13 @@ class player(xbmc.Player):
 
 
     def onPlayBackStopped(self):
+        # Kodi can emit Stopped (without Error) when OpenInputStream fails.
+        # Only an explicit overlay cancel or a stop after AV started is a user stop.
+        cancel = getattr(self, '_startup_cancel', None)
+        explicitly_cancelled = bool(callable(cancel) and cancel())
+        if not getattr(self, '_ever_started', False) and not explicitly_cancelled and not getattr(self, '_user_stopped', False):
+            self.onPlayBackError()
+            return
         if not self._startup_failed:self._user_stopped=True
         self.streamFinished=True
         if self._startup_failed:return
@@ -368,6 +400,7 @@ class player(xbmc.Player):
                 meta.pop('number_of_episodes', None)
             meta['playcount'] = 0
             meta.pop('overlay', None)
+            meta.pop('resume_position', None)
             # Keep manual source selection unless the user chose Autoplay.
             meta['select'] = '2' if self.meta.get('_autoplay_queue') else '1'
             # Clear stale flags when this episode originated in an older build.

@@ -41,12 +41,12 @@ QUALITY = {
     2: ('1080P', '1080p', 'FFF6C15A'),
     1: ('720P', '720p', 'FF87B9FF'),
     0: ('SD', 'SD', 'FFC2C9D1'),
-   -1: ('SD', 'SD', 'FFC2C9D1'),
+   -1: ('OFFEN', 'Ungeprüft', 'FFC2C9D1'),
 }
 
 
 def source_counts(items):
-    counts = {'4K': 0, '1440p': 0, '1080p': 0, '720p': 0, 'SD': 0}
+    counts = {'4K': 0, '1440p': 0, '1080p': 0, '720p': 0, 'SD': 0, 'Ungeprüft': 0}
     for item in items:
         _, bucket, _ = QUALITY[source_quality(item)]
         counts[bucket] += 1
@@ -57,6 +57,7 @@ class HybridSourceList(xbmcgui.WindowXMLDialog):
     def __init__(self, *args, **kwargs):
         self.entries = kwargs.pop('entries', [])
         self.metadata = _metadata(kwargs.pop('metadata', {}))
+        self.start_at = int(kwargs.pop('start_at',0))
         self.result_index = -1
         super().__init__(*args, **kwargs)
 
@@ -86,6 +87,8 @@ class HybridSourceList(xbmcgui.WindowXMLDialog):
                     '     [COLOR FF87B9FF]720p %d[/COLOR]'
                     '     [COLOR FFC2C9D1]SD %d[/COLOR]') % (
                         counts['1080p'], counts['720p'], counts['SD'])
+        if counts['Ungeprüft']:
+            summary += '     Ungeprüft %d' % counts['Ungeprüft']
         self.setProperty('nf.counts', summary)
         lst = self.getControl(500)
         lst.reset()
@@ -104,12 +107,12 @@ class HybridSourceList(xbmcgui.WindowXMLDialog):
             row.setProperty('nf.quality', quality)
             row.setProperty('nf.quality_group', quality_group)
             row.setProperty('nf.detail', '   |   '.join(parts)[:260])
-            row.setProperty('nf.language', _plain(src.get('language') or '').upper())
+            row.setProperty('nf.language', _plain(src.get('language') or '?').upper())
             row.setProperty('nf.number', '%02d' % (index + 1))
             row.setProperty('nf.quality_color', quality_color)
             lst.addItem(row)
         if self.entries:
-            lst.selectItem(0)
+            lst.selectItem(max(0,min(self.start_at,len(self.entries)-1)))
         self.setFocusId(500)
 
     def onClick(self, control_id):
@@ -126,12 +129,12 @@ class HybridSourceList(xbmcgui.WindowXMLDialog):
             self.close()
 
 
-def choose_source(items, meta):
+def choose_source(items, meta, start_at=0):
     """Return selected index (-1 on cancel); errors bubble to fallback dialog."""
     started=time.monotonic()
     addon_path = xbmcvfs.translatePath(xbmcaddon.Addon(ADDON_ID).getAddonInfo('path'))
     dialog = HybridSourceList('script-nebelflix-sources.xml', addon_path,
-                              'Default', '1080i', entries=items, metadata=meta)
+                              'Default', '1080i', entries=items, metadata=meta, start_at=start_at)
     try:
         dialog.doModal()
         return dialog.result_index

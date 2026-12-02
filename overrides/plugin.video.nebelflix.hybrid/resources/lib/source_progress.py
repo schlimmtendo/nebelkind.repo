@@ -69,6 +69,21 @@ def _save_logo(media, tmdb_id, url):
             pass
 
 
+def format_source_summary(items):
+    """Use the same display buckets as the source list; no new network calls."""
+    from resources.lib.quality_policy import source_quality
+    buckets = {4: 0, 3: 0, 2: 0, 1: 0, 0: 0, -1: 0}
+    for item in items:
+        buckets[source_quality(item)] += 1
+    parts = ['4K: %d' % buckets[4]]
+    if buckets[3]:
+        parts.append('1440p: %d' % buckets[3])
+    parts.extend(('1080p: %d' % buckets[2], '720p: %d' % buckets[1],
+                  'SD: %d' % buckets[0], 'Ungeprüft: %d' % buckets[-1],
+                  'Gesamt: %d' % sum(buckets.values())))
+    return ' | '.join(parts)
+
+
 class SourceProgress(xbmcgui.WindowXMLDialog):
     def __new__(cls, meta):
         return super(SourceProgress, cls).__new__(
@@ -148,7 +163,7 @@ class SourceProgress(xbmcgui.WindowXMLDialog):
             pass
 
     def close(self):
-        self.cancelled = True
+        # Programmatic completion is not a request to cancel playback.
         super(SourceProgress, self).close()
 
     def update(self, percent, message=''):
@@ -163,7 +178,7 @@ class SourceProgress(xbmcgui.WindowXMLDialog):
         self.getControl(21).setText(secondary.strip() if separator else '')
 
     def onAction(self, action):
-        if action.getId() in (9, 10, 92, 216):
+        if action.getId() in (9, 10, 13, 92, 216):
             self.cancelled = True
             self.close()
 

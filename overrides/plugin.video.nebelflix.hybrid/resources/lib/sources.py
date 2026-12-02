@@ -7,19 +7,17 @@ import xbmc
 import xbmcgui
 import re,json,random,time,threading,traceback
 from resources.lib.search_workers import SearchExecutor
-from resources.lib.source_schedule import fair_provider_order
+from resources.lib import external_sources
 from resources.lib import load_timing
 from resources.lib import log_utils, control
-from resources.lib.utils import get_titles
 from resources.lib.control import py2_decode, py2_encode, quote_plus, parse_qsl
-import resolveurl as resolver
 # from functools import reduce
 from resources.lib.control import getKodiVersion
 
 if int(getKodiVersion()) >= 20: from resources.lib.listitem import ListItemInfoTag
 
 # für self.sysmeta - zur späteren verwendung als meta
-_params = dict(parse_qsl(sys.argv[2].replace('?',''))) if len(sys.argv) > 1 else dict()
+_params = dict(parse_qsl(sys.argv[2].lstrip('?'))) if len(sys.argv) > 2 else {}
 
 
 class _NextProgress:
@@ -70,7 +68,7 @@ class sources:
         self.current = int(time.time())
         if 'sysmeta' in _params: self.sysmeta = _params['sysmeta'] # string zur späteren verwendung als meta
         self.watcher = False
-        self.executor = SearchExecutor(max_workers=3 if control.condVisibility('System.Platform.Android') else 6)
+        self.executor = SearchExecutor(max_workers=2 if control.condVisibility('System.Platform.Android') else 3)
         self.resolve_executor = SearchExecutor(max_workers=2)
         self._cancelled = threading.Event()
         self._collecting = True
@@ -92,7 +90,6 @@ class sources:
         imdb = data.get('imdb_id') if 'imdb_id' in data else data.get('imdbnumber') if 'imdbnumber' in data else None
         if not imdb and 'imdb' in data: imdb = data.get('imdb')
         tmdb = data.get('tmdb_id') if 'tmdb_id' in data else None
-        self._mscout_tmdb_id = str(tmdb or '')
         #if tmdb and not imdb: print 'hallo' #TODO
         season = data.get('season') if 'season' in data else 0
         episode = data.get('episode') if 'episode' in data else 0
@@ -144,24 +141,8 @@ class sources:
                     control.window.setProperty(self.metaProperty, meta)
                     control.sleep(2)
                     return control.execute('Container.Update(%s?action=addItem&title=%s)' % (sys.argv[0], quote_plus(title)))
-                # Source picker, preserving the existing resolution/fallback logic.
-                elif select == '1':
-                    try:
-                        from resources.lib.source_list_window import choose_source
-                        picked = choose_source(items, meta)
-                    except Exception as exc:
-                        log_utils.log('Quellenliste nicht geladen, nutze Standarddialog: %s' % exc,
-                                      log_utils.LOGERROR)
-                        picked = control.selectDialog([i['label'] for i in items])
-                    if picked < 0:
-                        return
-                    url = self.sourcesDialog(items, start_at=picked)
-                    if url == 'close://':
-                        return
-                elif select == '0':
-                    url = self.sourcesDialog(items)
-                    if url == 'close://':
-                        return
+                elif select in ('0','1'):
+                    return self._play_manual_sources(items,title,meta,custom=str(select)=='1')
                 # Autoplay
                 else:
                     try:autoplay_meta=json.loads(meta) if isinstance(meta,str) else meta
@@ -175,12 +156,15 @@ class sources:
             except: pass
 
             from resources.lib.player import player
-            player().run(title, url, meta)
+            player().run(title, url, meta,
+                         cancel_start=self._manual_start_cancelled,
+                         startup_finished=self._finish_manual_progress)
         except Exception as e:
             log_utils.log('Error %s' % str(e), log_utils.LOGERROR)
         finally:
             progress=getattr(self,'_autoplay_progress',None)
             if progress:progress.finish()
+            self._finish_manual_progress()
             self._cancelled.set()
             self.executor.shutdown(wait=False)
             self.resolve_executor.shutdown(wait=False)
@@ -381,9 +365,7 @@ class sources:
 
             future = self.resolve_executor.submit(self.sourcesResolve, item)
 
-            # edit for captcha
-            waiting_time = start_time =30
-            if item['provider'] == 'burningseries': waiting_time = start_time = max(5,min(120,int(control.getSetting('captcha.timeout', '120'))))
+            waiting_time = start_time = 30
             hard_deadline=time.monotonic()+start_time
             while waiting_time > 0 and time.monotonic()<hard_deadline:
                 try:
@@ -423,207 +405,157 @@ class sources:
             self.resolve_executor.shutdown(wait=False)
 
 
-    def getSources(self, title, year, imdb, season, episode, originaltitle, premiered, quality='HD', timeout=30):
-        search_started=time.monotonic()
-        self._collecting=True
-        #TODO
-        control.idle() #ok
-        from resources.lib.source_progress import SourceProgress
-        progressDialog = (self._autoplay_progress if getattr(self,'_autoplay_active',False)
-                          else _NextProgress() if self._series_next_autoplay
-                          else SourceProgress(json.loads(self.sysmeta)))
-        progressDialog.create(control.addonInfo('name'), '')
-        progressDialog.update(0)
-        progressDialog.update(0, "Quellen werden vorbereitet")
+    def getSources(self, title, year, imdb, season, episode, originaltitle, premiered, quality='HD', timeout=60):
+        started = time.monotonic()
+        self.sources = []
+        self._collecting = True
+        control.idle()
+        from resources.lib.source_progress import ContinuousProgress, format_source_summary
         try:
-            content_typ = 'movies' if season == 0 or season == '' or season == None else 'shows'
-            titles = get_titles(title, originaltitle, imdb, content_typ)
-
-            for _provider_name, _provider_obj in self.provider_sources:
-                if _provider_name.startswith('MS-'):
-                    _provider_obj.tmdb_id = getattr(self, '_mscout_tmdb_id', '')
-            sourceDict = [(i[0], i[1], i[1].priority) for i in self.provider_sources]
-            random.shuffle(sourceDict)
-            sourceDict = fair_provider_order(sourceDict)
-
-            futures = {self.executor.submit(self._getSource, titles, year, season, episode, imdb, provider[0], provider[1]): provider[0] for provider in sourceDict}
-
-            try: timeout = int(control.getSetting('scrapers.timeout'))
-            except: pass
-            timeout=max(5,min(timeout,120))
-            search_deadline=time.monotonic()+timeout
-        
-            quality = (('0' if control.getSetting('mscout.autoplay.allow4k') != 'false'
-                        else control.getSetting('hosts.quality'))
-                       if getattr(self, '_autoplay_active', False)
-                       else control.getSetting('hosts.quality'))
-            if quality == '': quality = '0'
-
-            source_4k = 0
-            source_1080 = 0
-            source_720 = 0
-            source_sd = 0
-            total = 0
-            total_format = '[COLOR %s]%s[/COLOR]' if control.getSetting('bold_labels') == 'false' else '[COLOR %s][B]%s[/B][/COLOR]'
-            pdiag_format = '4K: %s | 1080p: %s | 720p: %s | SD: %s | %s: %s'.split('|')
-
-
-            for i in range(0, 4 * timeout):
-                try:
-                    if time.monotonic()>=search_deadline:
+            meta = json.loads(getattr(self, 'sysmeta', '{}'))
+        except (ValueError, TypeError):
+            meta = {}
+        meta.update(title=title, originaltitle=originaltitle or title, year=year,
+                    imdb_id=imdb, season=external_sources.integer(season),
+                    episode=external_sources.integer(episode), premiered=premiered)
+        meta.setdefault('mediatype', 'tvshow' if meta['episode'] else 'movie')
+        self._search_progress = None
+        if getattr(self, '_autoplay_active', False):
+            dialog = self._autoplay_progress
+        elif self._series_next_autoplay:
+            dialog = _NextProgress()
+        else:
+            dialog = self._search_progress = ContinuousProgress(meta)
+        search_completed = False
+        early_results = False
+        dialog.create(control.addonInfo('name'), '')
+        dialog.update(0, format_source_summary([])+'[CR]Installierte Add-ons werden geprüft')
+        self._bridge_status = {}
+        self._bridge_partial = {}
+        received = {}
+        origins = external_sources.enabled_origins()
+        try: timeout = max(15,min(120,int(control.getSetting('external.timeout') or 60)))
+        except (ValueError, TypeError): timeout = 60
+        deadline = time.monotonic() + timeout
+        limit_after_first = control.getSetting('external.fast_results') != 'false'
+        try: after_first_seconds = max(1,min(60,int(float(control.getSetting('external.after_first_timeout') or 10))))
+        except (ValueError,TypeError): after_first_seconds = 10
+        first_result_at = None
+        futures = {}
+        monitor = xbmc.Monitor()
+        def cancelled():
+            return self._cancelled.is_set() or not self._collecting or monitor.abortRequested() or time.monotonic() >= deadline
+        try:
+            for origin in origins:
+                futures[self.executor.submit(self._getSource, origin, meta, deadline, cancelled)] = origin
+            pending = set(futures)
+            while pending and time.monotonic() < deadline:
+                if monitor.abortRequested() or getattr(dialog,'iscanceled',lambda:False)():
+                    self._cancelled.set()
+                    self.sources = []
+                    return []
+                done = {f for f in pending if f.done()}
+                pending -= done
+                for f in done:
+                    try:
+                        received[futures[f]]=f.result() or []
+                    except Exception as exc:
+                        log_utils.log('[Hybrid external] %s: %s' % (futures[f], type(exc).__name__), log_utils.LOGWARNING)
+                self.sources=[row for origin in origins for row in received.get(origin,self._bridge_partial.get(origin,[]))]
+                if self.sources and first_result_at is None:first_result_at=time.monotonic()
+                summary = format_source_summary(self.sources)
+                active = ', '.join(futures[f] for f in futures if f in pending)
+                completed = len(futures) - len(pending)
+                elapsed = time.monotonic() - started
+                progress = min(99, max(int(100 * completed / max(1, len(futures))), int(90 * elapsed / max(1, timeout))))
+                detail = 'Rückmeldungen: %d/%d · Suchzeit: %d Sekunden' % (completed, len(futures), elapsed)
+                if active:
+                    detail += ' · Ausstehend: ' + active
+                if limit_after_first and first_result_at is not None:
+                    remaining=max(0,after_first_seconds-(time.monotonic()-first_result_at))
+                    detail += ' · Nachsuche: noch %d Sekunden' % int(remaining+.999)
+                states = list(self._bridge_status.items())
+                if states:detail += '[CR]' + ' · '.join('%s: %s' % (o,v) for o,v in states)
+                dialog.update(progress, summary + '[CR]' + detail)
+                if self.sources and limit_after_first:
+                    fast_origins=[o for o in origins if o in ('XSHIP','MOVIESCOUT')]
+                    cached_ready=bool(fast_origins) and all(self._bridge_status.get(o,'').startswith('Zwischenspeicher') for o in fast_origins)
+                    if time.monotonic()-first_result_at >= after_first_seconds or (elapsed >= 2 and cached_ready):
+                        early_results=True
                         break
-                    if control.abortRequested: return sys.exit()
-                    try:
-                        if getattr(progressDialog,'iscanceled',lambda:False)():
-                            self.sources = []
-                            return progressDialog.close() or []
-                    except:
-                        pass
-
-                    if len(self.sources) > 0:
-                        if quality in ['0']:
-                            source_4k = len([e for e in self.sources if e['quality'] == '4K'])
-                            source_1080 = len([e for e in self.sources if e['quality'] in ['1440p','1080p']])
-                            source_720 = len([e for e in self.sources if e['quality'] in ['720p','HD']])
-                            source_sd = len([e for e in self.sources if e['quality'] not in ['4K','1440p','1080p','720p','HD']])
-                        elif quality in ['1']:
-                            source_1080 = len([e for e in self.sources if e['quality'] in ['1440p','1080p']])
-                            source_720 = len([e for e in self.sources if e['quality'] in ['720p','HD']])
-                            source_sd = len([e for e in self.sources if e['quality'] not in ['4K','1440p','1080p','720p','HD']])
-                        elif quality in ['2']:
-                            source_1080 = len([e for e in self.sources if e['quality'] in ['1080p']])
-                            source_720 = len([e for e in self.sources if e['quality'] in ['720p','HD']])
-                            source_sd = len([e for e in self.sources if e['quality'] not in ['4K','1440p','1080p','720p','HD']])
-                        elif quality in ['3']:
-                            source_720 = len([e for e in self.sources if e['quality'] in ['720p','HD']])
-                            source_sd = len([e for e in self.sources if e['quality'] not in ['4K','1440p','1080p','720p','HD']])
-                        else:
-                            source_sd = len([e for e in self.sources if e['quality'] not in ['4K','1440p','1080p','720p','HD']])
-                    
-                        total = source_4k + source_1080 + source_720 + source_sd
-
-                    source_4k_label = total_format % ('red', source_4k) if source_4k == 0 else total_format % ('lime', source_4k)
-                    source_1080_label = total_format % ('red', source_1080) if source_1080 == 0 else total_format % ('lime', source_1080)
-                    source_720_label = total_format % ('red', source_720) if source_720 == 0 else total_format % ('lime', source_720)
-                    source_sd_label = total_format % ('red', source_sd) if source_sd == 0 else total_format % ('lime', source_sd)
-                    source_total_label = total_format % ('red', total) if total == 0 else total_format % ('lime', total)
-
-                    try:
-                        info = [name.upper() for future, name in futures.items() if not future.done()]
-                        string4 = "Total"
-                        if quality in ['0']:
-                            line1 = '|'.join(pdiag_format) % (source_4k_label, source_1080_label, source_720_label, source_sd_label, str(string4), source_total_label)
-                        elif quality in ['1']:
-                            line1 = '|'.join(pdiag_format[1:]) % (source_1080_label, source_720_label, source_sd_label, str(string4), source_total_label)
-                        elif quality in ['2']:
-                            line1 = '|'.join(pdiag_format[1:]) % (source_1080_label, source_720_label, source_sd_label, str(string4), source_total_label)
-                        elif quality in ['3']:
-                            line1 = '|'.join(pdiag_format[2:]) % (source_720_label, source_sd_label, str(string4), source_total_label)
-                        else:
-                            line1 = '|'.join(pdiag_format[3:]) % (source_sd_label, str(string4), source_total_label)
-
-                        if (i / 2) < timeout:
-                            string = "Verbleibende Indexseiten: %s"
-                        else:
-                            string = 'Waiting for: %s'
-
-                        if len(info) > 6: line = line1 + string % (str(len(info)))
-                        elif len(info) > 1: line = line1 + string % (', '.join(info))
-                        elif len(info) == 1: line = line1 + string % (''.join(info))
-                        else: line = line1 + 'Suche beendet!'
-
-                        percent = int(100 * (1-(search_deadline-time.monotonic())/timeout))
-                        progressDialog.update(max(1,min(100,percent)), line1 + '[CR]Quellensuche: ' + (', '.join(info[:6]) or 'Abgeschlossen'))
-
-                        if len(info) == 0: break
-                        # Quick mode is opt-in: avoids waiting for slow/dead scrapers
-                        # once several usable candidates have already appeared.
-                        if (control.getSetting('hybrid.fast.search') == 'true'
-                                and not (getattr(self, '_autoplay_active', False) and
-                                         control.getSetting('mscout.autoplay.quality') in ('', '0', '3'))
-                                and i >= 10 and total >= 3):
-                            break
-                        elif str(control.getSetting('hosts.limit')) == 'true':
-                            if total >= int(control.getSetting('hosts.limit.num')): break
-
-                        # if total >= 3 or len(info) == 0: break
-
-                    except Exception as e:
-                        log_utils.log('Exception Raised: %s' % str(e), log_utils.LOGERROR)
-
-                    control.sleep(.25)
-                except:
-                    pass
-
-
-            try: progressDialog.close()
-            except: pass
+                if pending: monitor.waitForAbort(.2)
+            for f in pending:
+                if f.done():
+                    try: received[futures[f]]=f.result() or []
+                    except Exception: pass
+                else:
+                    self._record_scraper_stat(futures[f], 'DEFERRED' if early_results else 'TIMEOUT', len(self._bridge_partial.get(futures[f],[])), time.monotonic()-started)
+            self.sources=[row for origin in origins for row in received.get(origin,self._bridge_partial.get(origin,[]))]
+            if origins:
+                dialog.update(100, format_source_summary(self.sources) + '[CR]Suche beendet · Ergebnisse werden gefiltert')
+            if not origins:
+                control.infoDialog('Keine aktivierten externen Add-ons gefunden.', sound=False, icon='INFO')
+            search_completed = True
         finally:
-            progressDialog.close()
             self._collecting = False
-            scout_futures = [f for f, name in locals().get('futures', {}).items()
-                             if name.startswith('MS-')]
-            if scout_futures:
-                scout_stats = [s for name, s in self.scraper_stats.copy().items()
-                               if name.startswith('MS-')]
-                log_utils.log('MovieScout Suche: %d geplant, %d gestartet, %d fertig, %d Quellen' % (
-                    len(scout_futures), len(scout_stats),
-                    sum(s['status'] != 'RUNNING' for s in scout_stats),
-                    sum(s['count'] for s in scout_stats)), log_utils.LOGINFO)
-            for future in locals().get('futures', {}):
-                future.cancel()
-            load_timing.record('hybrid','source.search',search_started,count=len(self.sources))
-        self.sourcesFilter()
-        return self.sources
-
-
-    def _getSource(self, titles, year, season, episode, imdb, source, call, originaltitle=''):
-        if self._cancelled.is_set() or not self._collecting:
-            return
-        started = time.time()
-        self._record_scraper_stat(source, 'RUNNING', 0, 0)
+            for f in futures: f.cancel()
+            try:
+                if self._search_progress is not None:
+                    if not search_completed:
+                        self._search_progress.finish()
+                        self._search_progress = None
+                else:
+                    dialog.close()
+            except Exception:
+                pass
+            load_timing.record('hybrid','source.search',started,count=len(self.sources))
+        received_count = len(self.sources)
         try:
-            if source == 'kinokiste' and season and episode:
-                found_sources = call.run(
-                    titles, year, season, episode, imdb,
-                    originaltitle=originaltitle
-                )
-            else:
-                found_sources = call.run(titles, year, season, episode, imdb)  # kasi self.hostDict
-            if self._cancelled.is_set() or not self._collecting:
-                return
-            if not found_sources:
-                self._record_scraper_stat(source, 'EMPTY', 0, time.time() - started)
-                return
-            found_sources = [json.loads(t) for t in set(json.dumps(d, sort_keys=True) for d in found_sources)]
-            for item in found_sources:
-                item.update({'provider': source})
-                if season and episode:
-                    # Serienquellen speichern nur die kleinen Angaben, die zum
-                    # frischen Nachladen beim Anklicken benötigt werden. Filme
-                    # erhalten diese Felder nicht und bleiben vollständig unverändert.
-                    item.update({
-                        'isSeries': True,
-                        'season': int(season),
-                        'episode': int(episode),
-                        '_seriesRefresh': {
-                            'titles': [str(t) for t in titles[:5]],
-                            'originaltitle': str(originaltitle or ''),
-                            'year': year,
-                            'imdb': imdb,
-                            'provider': source
-                        }
-                    })
-                if 'priority' not in item: item.update({'priority': 100})
-                if 'prioHoster' not in item: item.update({'prioHoster': 100})
-            self.sources.extend(found_sources)
-            self._record_scraper_stat(source, 'OK', len(found_sources), time.time() - started)
-        except Exception as e:
-            error_text = '%s: %s' % (e.__class__.__name__, str(e))
-            trace = traceback.format_exc(limit=5).strip()
-            if trace and 'NoneType: None' not in trace:
-                error_text += ' | ' + trace.replace('\n', ' <- ')
-            self._record_scraper_stat(source, 'ERROR', 0, time.time() - started, error_text)
+            self.sourcesFilter()
+            if self._search_progress is not None and not dialog.iscanceled():
+                dialog.update(100, format_source_summary(self.sources)
+                              + '[CR]%d gefunden · %d nach Filterung' %
+                              (received_count, len(self.sources)))
+                # Allow Kodi to render the final count before switching windows.
+                monitor.waitForAbort(0.15)
+            if self._search_progress is not None and dialog.iscanceled():
+                self.sources = []
+            return self.sources
+        finally:
+            if self._search_progress is not None:
+                self._search_progress.finish()
+                self._search_progress = None
+
+    def _getSource(self, origin, meta, deadline, cancelled):
+        if cancelled(): return []
+        started = time.monotonic()
+        self._record_scraper_stat(origin,'RUNNING',0,0)
+        try:
+            def status(operation,count,rows=None):
+                labels={'sources':'Quellensuche','direct_sources':'Direkte Anbietersuche','search_directory':'Inhaltssuche','hoster_directory':'Hoster prüfen','listing_directory':'Staffel/Folgen prüfen','cache':'Zwischenspeicher','pending':'Abfrage läuft bereits'}
+                text=labels.get(operation,'Suche')
+                if count:text+=' · %d Treffer' % count
+                self._bridge_status[origin]=text
+                if rows is not None and operation == 'direct_sources':
+                    self._bridge_partial[origin]=external_sources.normalized_direct(origin,rows)
+                elif rows is not None and origin == 'XSTREAM' and operation == 'hoster_directory':
+                    current=self._bridge_partial.get(origin,[])
+                    merged={item['url']:item for item in current+external_sources.normalized_xstream_hosters(rows)}
+                    self._bridge_partial[origin]=list(merged.values())
+            found = external_sources.search(origin, meta, cancelled, max(1,deadline-time.monotonic()-2),status=status)
+            if cancelled(): return []
+            unique = {}
+            for row in found:
+                key=(row.get('provider'),row.get('source'),row.get('url'))
+                unique.setdefault(key,row)
+            result=list(unique.values())
+            self._record_scraper_stat(origin,'OK' if result else 'DEFERRED' if self._bridge_status.get(origin,'').startswith('Abfrage läuft bereits') else 'EMPTY',len(result),time.monotonic()-started)
+            log_utils.log('[Hybrid external] %s: %d Quellen' % (origin,len(result)), log_utils.LOGINFO)
+            return result
+        except Exception as exc:
+            self._record_scraper_stat(origin,'ERROR',0,time.monotonic()-started,type(exc).__name__)
+            log_utils.log('[Hybrid external] %s: %s' % (origin,type(exc).__name__), log_utils.LOGWARNING)
+            return []
 
 
     def _record_scraper_stat(self, provider, status, count, duration, error=''):
@@ -652,7 +584,8 @@ class sources:
     def sourcesFilter(self):
         # # only german
         _de = ('de', 'deu', 'ger', 'deutsch', 'german', 'german dub', 'ger-sub')
-        self.sources = [i for i in self.sources if i['language'].strip().lower() in _de]
+        allow_unknown = control.getSetting('external.unknown.language') != 'false'
+        self.sources = [i for i in self.sources if i.get('language','').strip().lower() in _de or (allow_unknown and not i.get('language'))]
         if not self.sources:
             return
         quality = (('0' if control.getSetting('mscout.autoplay.allow4k') != 'false'
@@ -682,7 +615,7 @@ class sources:
             seen_keys = set()
             deduped = []
             for s in self.sources:
-                key = (s.get('provider', ''), s.get('source', ''), s.get('quality', ''), s.get('info', ''))
+                key = (s.get('addon_origin', ''), s.get('provider', ''), s.get('source', ''), s.get('quality', ''), s.get('info', ''))
                 if key not in seen_keys:
                     seen_keys.add(key)
                     deduped.append(s)
@@ -694,10 +627,11 @@ class sources:
         if probe_mode == '1' and total_sources:
             from concurrent.futures import wait, FIRST_COMPLETED
             selected = list(self.sources[:8])
-            from resources.lib.source_progress import SourceProgress
+            from resources.lib.source_progress import SourceProgress, format_source_summary
             dialog = (self._autoplay_progress if getattr(self,'_autoplay_active',False)
-                      else SourceProgress(json.loads(self.sysmeta)))
-            dialog.create(control.addonInfo('name'), 'Ermittle Aufloesung und Bitrate ...')
+                      else getattr(self, '_search_progress', None)
+                      or SourceProgress(json.loads(self.sysmeta)))
+            dialog.create(control.addonInfo('name'), format_source_summary(self.sources)+'[CR]Ermittle Auflösung und Bitrate …')
             pool = SearchExecutor(max_workers=2)
             pending = set(pool.submit(self._get_resolution, src) for src in selected)
             deadline = time.monotonic() + 4.0
@@ -718,7 +652,7 @@ class sources:
                         except Exception:
                             pass
                     dialog.update(int(100 * (len(selected) - len(pending)) / len(selected)),
-                                  'Ermittle Aufloesung und Bitrate ...')
+                                  format_source_summary(self.sources)+'[CR]Medienprüfung: %d/%d' % (len(selected)-len(pending),len(selected)))
             finally:
                 for future in pending:
                     future.cancel()
@@ -746,6 +680,12 @@ class sources:
         elif sort_type == 3:
             self.sources.sort(key=lambda k: int(k.get('prioHoster', 100)))
 
+        if control.getSetting('hosts.limit') == 'true':
+            try:
+                from resources.lib.quality_policy import order_sources
+                self.sources = order_sources(self.sources, '0')[:max(1,int(control.getSetting('hosts.limit.num') or 15))]
+            except (TypeError, ValueError):
+                pass
         for idx, source in enumerate(self.sources):
             source['label'] = self._build_label(idx, source)
         return self.sources
@@ -761,7 +701,7 @@ class sources:
             def close(self): pass
 
         try:
-            if not str(source.get('url') or '').lower().startswith(('http://', 'https://')):
+            if not str(source.get('url') or '').lower().startswith(('http://', 'https://')) or not source.get('direct'):
                 return
             source_name = source.get('source')
             provider = source.get('provider')
@@ -838,7 +778,8 @@ class sources:
             try: f = (' | '.join(['[I]%s [/I]' % info.strip() for info in item.get('info', '').split('|')]))
             except: f = ''
             label = '%02d | %s | ' % (idx+1, _bold(p))
-            if q in ('4K', '1440p', '1080p', '720p'): label += '%s | %s' % (s, _bold('[I]%s [/I]' % q))
+            if q == 'UNKNOWN': label += '%s | UNGEPRÜFT' % s
+            elif q in ('4K', '1440p', '1080p', '720p'): label += '%s | %s' % (s, _bold('[I]%s [/I]' % q))
             elif 'x' in q: label += '%s | %s' % (s, _bold('[I]%s [/I]' % q))
             else:  label += '%s' % s
             if f: label += ' | %s' % f
@@ -849,6 +790,8 @@ class sources:
             label = re.sub(r'\|(?:\s+|)$', '', label)
             label = label.upper()
 
+        if item.get('addon_origin') and not item.get('language'):
+            label += ' | SPRACHE OFFEN'
         if item.get('prioHoster', 0) >= 999:
             label += ' | [COLOR red]CAPTCHA[/COLOR]'
         return label
@@ -912,150 +855,138 @@ class sources:
 
 
     def sourcesResolve(self, item, info=False):
-        if self._cancelled.is_set():return None
+        if self._cancelled.is_set(): return None
+        self.url = None
         try:
-            self.url = None
-            url = item['url']
-            direct = item['direct']
-            local = item.get('local', False)
-            provider = item['provider']
-            call = [i[1] for i in self.provider_sources if i[0] == provider][0]
-            url = call.resolve(url)
-            if self._cancelled.is_set():return None
-
-            # Resolve hoster pages even when a provider incorrectly marks them
-            # direct. An unsupported non-direct URL is not a playable stream.
-            if not local and str(url or '').startswith(('http://','https://')):
-                valid=False
-                try:
-                    hmf=resolver.HostedMediaFile(url=url,include_disabled=True,include_universal=False,include_popups=False)
-                    valid=hmf.valid_url()
-                    if not valid and (not direct or item.get('prioHoster',0)>=999):
-                        hmf=resolver.HostedMediaFile(url=url,include_disabled=True,include_universal=False,include_popups=True)
-                        valid=hmf.valid_url()
-                    if valid:
-                        if self._cancelled.is_set():return None
-                        url=hmf.resolve() or None
-                    elif not direct:
-                        log_utils.log('Hoster-Link nicht durch ResolveURL unterstützt: '+str(provider),log_utils.LOGWARNING)
-                        url=None
-                except Exception:
-                    if not direct or valid:url=None
-            elif not direct and not local:
-                url=None
-
-            if url == None or (not '://' in str(url) and not local):
-                log_utils.log('Kein Video Link gefunden: Provider %s / %s / %s ' % (item['provider'], item['source'], str(item['source'])), log_utils.LOGERROR)
-                raise Exception()
-
-            # if not utils.test_stream(url):
-            #     log_utils.log('URL Test Error: %s' % url, log_utils.LOGERROR)
-            #     raise Exception()
-
-            # url = utils.m3u8_check(url)
-
-            if url:
-                # No sensitive signed URL, token or cookie in the logs.
-                try:
-                    from urllib.parse import urlparse
-                    media_url = str(url).split('|', 1)[0]
-                    host = urlparse(media_url).hostname or 'unbekannt'
-                    fmt = 'HLS' if '.m3u8' in media_url.lower() else ('DASH' if '.mpd' in media_url.lower() else 'Datei/Hoster')
-                    log_utils.log('[HybridPlayback] Provider=%s Hoster=%s Ziel=%s Typ=%s Header=%s' % (
-                        provider, item.get('source', ''), host, fmt, 'ja' if '|' in str(url) else 'nein'), log_utils.LOGINFO)
-                except Exception:
-                    pass
-                if self._cancelled.is_set():return None
-                self.url = url
-                return url
-            else:
-                raise Exception()
-        except:
+            from urllib.parse import urlsplit
+            url = external_sources.resolve(item, self._cancelled.is_set)
+            if self._cancelled.is_set() or not isinstance(url,str): return None
+            if not external_sources.belongs(item.get('addon_origin'),url):
+                if urlsplit(url.split('|',1)[0]).scheme not in ('http','https','file','special','smb','nfs'):
+                    return None
+            if not info:
+                from resources.lib.stream_validation import available
+                if not available(url) or self._cancelled.is_set():return None
+            self.url = url
+            log_utils.log('[HybridPlayback] Addon=%s Provider=%s Hoster=%s' % (
+                item.get('addon_origin',''),item.get('provider',''),item.get('source','')),log_utils.LOGINFO)
+            return url
+        except Exception as exc:
+            log_utils.log('[Hybrid external] Auflösung: '+type(exc).__name__, log_utils.LOGWARNING)
             if info: self.errorForSources()
-            return
+            return None
 
+
+    def _finish_manual_progress(self):
+        dialog = getattr(self, '_manual_progress', None)
+        self._manual_progress = None
+        if dialog is not None:
+            try:
+                dialog.close()
+            except Exception:
+                pass
+
+    def _manual_start_cancelled(self):
+        dialog = getattr(self, '_manual_progress', None)
+        return self._cancelled.is_set() or (dialog is not None and dialog.iscanceled())
+
+    def _dismiss_failed_start(self):
+        """Only dismiss Kodi's OK error during our confirmed failed start."""
+        monitor=xbmc.Monitor()
+        for _ in range(5):
+            if xbmc.getCondVisibility('Window.IsActive(okdialog)'):
+                control.execute('Dialog.Close(okdialog,true)')
+            if monitor.waitForAbort(.1):break
+
+    def _play_manual_sources(self,items,title,meta,custom=True):
+        from resources.lib.player import player
+        try:metadata=json.loads(meta) if isinstance(meta,str) else dict(meta)
+        except (ValueError,TypeError):metadata={}
+        selected=0
+        while not self._cancelled.is_set():
+            if custom:
+                try:
+                    from resources.lib.source_list_window import choose_source
+                    selected=choose_source(items,metadata,start_at=selected)
+                except Exception as exc:
+                    log_utils.log('Quellenliste: '+type(exc).__name__,log_utils.LOGWARNING)
+                    selected=control.selectDialog([row['label'] for row in items])
+            else:selected=control.selectDialog([row['label'] for row in items])
+            if selected<0:return
+            url=self.sourcesDialog(items,start_at=selected)
+            if url=='close://' or self._cancelled.is_set():return
+            if url:
+                current=player()
+                current.run(title,url,dict(metadata),direct=True,
+                            cancel_start=self._manual_start_cancelled,
+                            startup_finished=self._finish_manual_progress)
+                if current._ever_started or current._user_stopped:return
+                self._dismiss_failed_start()
+            self._finish_manual_progress()
+            control.infoDialog('Quelle nicht verfügbar. Bitte eine andere wählen.',sound=False,icon='INFO')
+            # Keep the existing list and selected position; never scrape again
+            # or silently choose another source in manual mode.
 
     def sourcesDialog(self, items, start_at=None):
-        # start_at is provided by the poster list; otherwise keep old Dialog.
         if start_at is None:
-            labels = [i['label'] for i in items]
-            select = control.selectDialog(labels)
+            select = control.selectDialog([i['label'] for i in items])
         else:
             select = int(start_at)
         if select < 0 or select >= len(items):
             return 'close://'
 
-        # A manual click selects exactly one source, not forty hidden fallbacks.
-        items = [items[select]]
-
-        header = control.addonInfo('name')
-        header2 = header.upper()
-
-        progressDialog = control.progressDialog if control.getSetting('progress.dialog') == '0' else control.progressDialogBG
-        progressDialog.create(header, '')
-        progressDialog.update(0)
-
-        block = None
-
+        item = items[select]
+        from resources.lib.source_progress import SourceProgress, format_source_summary
         try:
-            for i in range(len(items)):
-                try:
-                    if items[i]['source'] == block: raise Exception()
-
-                    future = self.resolve_executor.submit(self.sourcesResolve, items[i])
-
-                    try:
-                        if getattr(progressDialog,'iscanceled',lambda:False)(): break
-                        progressDialog.update(int((100 / float(len(items))) * i), str(items[i]['label']))
-                    except:
-                        progressDialog.update(int((100 / float(len(items))) * i), str(header2) + str(items[i]['label']))
-
-                    waiting_time = 30
-                    hard_deadline=time.monotonic()+30
-                    while waiting_time > 0 and time.monotonic()<hard_deadline:
-                        try:
-                            if control.abortRequested: return sys.exit() #xbmc.Monitor().abortRequested()
-                            if getattr(progressDialog,'iscanceled',lambda:False)(): return progressDialog.close()
-                        except:
-                            pass
-
-                        if future.done(): break
-                        control.sleep(1)
-
-                        waiting_time = waiting_time - 1
-
-                        if control.condVisibility('Window.IsActive(virtualkeyboard)') or \
-                                control.condVisibility('Window.IsActive(yesnoDialog)') or \
-                                control.condVisibility('Window.IsActive(ProgressDialog)'):
-                            waiting_time = waiting_time + 1 #dont count down while dialog is presented ## control.condVisibility('Window.IsActive(PopupRecapInfoWindow)') or \
-
-                    if not future.done():
-                        block = items[i]['source']
-                        self._cancelled.set()
-                        future.cancel()
-                        raise Exception()
-                    resolved_url = future.result()
-                    if not resolved_url:
-                        raise Exception()
-
-                    self.selectedSource = items[i]['label']
-
-                    try: progressDialog.close()
-                    except: pass
-
-                    control.execute('Dialog.Close(virtualkeyboard)')
-                    control.execute('Dialog.Close(yesnoDialog)')
-                    return resolved_url
-                except:
-                    pass
-
-            try: progressDialog.close()
-            except: pass
-
-        except Exception as e:
-            try: progressDialog.close()
-            except: pass
-            log_utils.log('Error %s' % str(e), log_utils.LOGINFO)
+            meta = json.loads(getattr(self, 'sysmeta', '{}'))
+        except (ValueError, TypeError):
+            meta = {}
+        dialog = SourceProgress(meta)
+        self._manual_progress = dialog
+        origin = str(item.get('addon_origin') or item.get('provider') or '')
+        host = str(item.get('source') or '')
+        quality = str(item.get('quality') or '')
+        details = ' · '.join(v for v in (origin, host, quality) if v)
+        future = None
+        handoff = False
+        monitor = xbmc.Monitor()
+        try:
+            control.idle()
+            dialog.create(control.addonInfo('name'), '%d Quellen gefunden · Quelle %d gewählt[CR]%s' % (len(items), select+1, details))
+            future = self.resolve_executor.submit(self.sourcesResolve, item)
+            started = time.monotonic()
+            deadline = started + 30
+            while not future.done():
+                if self._manual_start_cancelled() or monitor.abortRequested():
+                    self._cancelled.set()
+                    future.cancel()
+                    return 'close://'
+                if time.monotonic() >= deadline:
+                    self._cancelled.set()
+                    future.cancel()
+                    return None
+                elapsed = time.monotonic() - started
+                dialog.update(min(90, int(elapsed * 3)), '%d Quellen gefunden · Quelle %d wird geprüft[CR]%s' % (len(items), select+1, details))
+                if monitor.waitForAbort(0.2):
+                    self._cancelled.set()
+                    future.cancel()
+                    return 'close://'
+            if self._manual_start_cancelled():
+                self._cancelled.set()
+                return 'close://'
+            resolved_url = future.result()
+            if not resolved_url:
+                return None
+            self.selectedSource = item['label']
+            dialog.update(95, '%d Quellen gefunden · Wiedergabe wird gestartet …[CR]%s' % (len(items), details))
+            handoff = True
+            return resolved_url
+        except Exception as exc:
+            log_utils.log('Quellenvorbereitung: ' + type(exc).__name__, log_utils.LOGWARNING)
+            return None
+        finally:
+            if not handoff:
+                self._finish_manual_progress()
 
 
     def autoplay_sources(self,items,title,meta):
@@ -1088,14 +1019,10 @@ class sources:
         def start(url,index):
             dialog.update(95,'Quelle %d von %d · Wiedergabe wird gestartet …' % (index,len(items)))
             current=player()
-            current.run(title,url,dict(meta),direct=index>1,cancel_start=cancelled)
+            current.run(title,url,dict(meta),direct=True,cancel_start=cancelled)
             if current._startup_failed and not current._ever_started and not current._user_stopped:
-                # Do not start the next attempt behind Kodi's playback-error dialog.
-                deadline=time.monotonic()+60
-                while (xbmc.getCondVisibility('Window.IsActive(okdialog)')
-                       or xbmc.getCondVisibility('Window.IsActive(yesnodialog)')):
-                    if monitor.waitForAbort(0.25) or time.monotonic()>=deadline:
-                        return dict(stopped=True)
+                self._dismiss_failed_start()
+            log_utils.log('Autoplay Player-Status: gestartet=%s, stopp=%s, fehler=%s' % (current._ever_started, current._user_stopped, current._startup_failed), log_utils.LOGINFO)
             return dict(started=current._ever_started,stopped=current._user_stopped,failed=current._startup_failed)
         try:
             result=run(items,resolve,start,cancelled,report)
@@ -1168,17 +1095,8 @@ class sources:
 
     def getConstants(self):
         self.itemsProperty = '%s.container.items' % control.Addon.getAddonInfo('id')
-        self.metaProperty = '%s.container.meta'  % control.Addon.getAddonInfo('id')
-        from scrapers import sources
-        self.provider_sources = sources()
-        if control.getSetting('mscout.enable') == 'true':
-            try:
-                from resources.lib.movie_scout.bridge import get_providers
-                self.provider_sources.extend(get_providers())
-            except Exception as exc:
-                log_utils.log('MovieScout-Engine Ladefehler: %s' % type(exc).__name__, log_utils.LOGWARNING)
+        self.metaProperty = '%s.container.meta' % control.Addon.getAddonInfo('id')
 
-# https://github.com/michaz1988/michaz1988.github.io/issues/48
     def mediaInfo(self, source, dialog=None):
         import xbmcgui
         try:
@@ -1239,6 +1157,10 @@ class sources:
                 control.infoDialog("Stream-URL konnte nicht aufgelöst werden", sound=False, icon='INFO')
                 return
 
+            if url.startswith('plugin://'):
+                dialog.close()
+                xbmcgui.Dialog().ok('Medien-Info', 'Das Original-Add-on liefert die tatsächliche Stream-URL erst bei der Wiedergabe. Auflösung und Bitrate können vorab nicht geprüft werden.')
+                return
             dialog.update(50, 'Analysiere Stream...')
 
             from resources.lib import mediainfo

@@ -26,8 +26,23 @@ ALLOWED = {
     "plugin.video.nebelkindmusic",
     "skin.nebelflix",
 }
-RETIRED={"plugin.video.nebelflix.tv": {"resources/lib/guide.py", "resources/skins/Default/1080i/Guide.xml"}}
+RETIRED = {'plugin.video.nebelflix.tv': {'resources/skins/Default/1080i/Guide.xml', 'README-DE.txt', 'INFO_LINE_FIX.txt', 'resources/lib/guide.py'}, 'skin.nebelflix': {'tools/build_hubs.py', 'HUBS_0.5.75.txt', 'changelog.txt'}, 'plugin.video.nebelflix.hybrid': {'scrapers/scrapers_source/de/aniworld.py', 'scrapers/modules/cleantitle.py', 'HYBRID_README.txt', 'scrapers/modules/meinecloud.py', 'resources/lib/movie_scout/control.py', 'scrapers/modules/jsunpacker.py', 'scrapers/modules/__init__.py', 'MOVIESCOUT_INTEGRATION_README.txt', 'scrapers/scrapers_source/de/meinecloud.py', 'scrapers/scrapers_source/de/serienstream.py', 'scrapers/scrapers_source/de/netzkino.py', 'scrapers/modules/dom_parser.py', 'resources/lib/movie_scout/bridge.py', 'scrapers/scrapers_source/de/megakino.py', 'scrapers/scrapers_source/de/kkiste.py', 'scrapers/scrapers_source/de/streamcloud.py', 'NEBELFLIX_WIEDERGABEVERLAUF.txt', 'ScraperInfo.txt', 'scrapers/__init__.py', 'scrapers/scrapers_source/de/einschalten.py', 'resources/media/vavoo.png', 'scrapers/scrapers_source/de/vavoo.py', 'scrapers/scrapers_source/de/kinokiste.py', 'XSHIP_MOD_MIGRATION.txt', 'scrapers/modules/jsunpack.py', 'scrapers/scrapers_source/__init__.py', 'scrapers/scrapers_source/de/kinoking.py', 'scrapers/modules/getcontent.py', 'scrapers/scrapers_source/de/moflix.py', 'resources/lib/movie_scout/log.py', 'resources/lib/movie_scout/multiquest.py', 'scrapers/scrapers_source/de/burningseries.py', 'HYBRID_SKIN_INTEGRATION.txt', 'scrapers/scrapers_source/de/hdfilme.py', 'scrapers/scrapers_source/de/movie2k.py', 'scrapers/scrapers_source/de/kinoger.py', 'scrapers/scrapers_source/de/kool.py', 'scrapers/scrapers_source/de/filmpalast.py', 'resources/lib/xship_accounts.py', 'scrapers/scrapers_source/de/filmpro.py', 'scrapers/scrapers_source/de/__init__.py', 'scrapers/modules/source_utils.py', 'scrapers/scrapers_source/de/filmo.py', 'resources/lib/movie_scout/__init__.py', 'scrapers/modules/tools.py', 'scrapers/scrapers_source/de/huhu.py', 'SXMANAGER_INTEGRATION.txt'}}
 VERSION = re.compile(r"^[0-9][0-9A-Za-z.+_-]*$")
+
+
+CLEAN_ADDONS = {"skin.nebelflix", "plugin.video.nebelflix.tv", "plugin.video.nebelflix.hybrid"}
+def excluded_payload(addon_id, relative):
+    p = PurePosixPath(relative)
+    if "__pycache__" in p.parts or p.suffix.lower() in (".pyc", ".pyo"):
+        return True
+    if addon_id not in CLEAN_ADDONS:
+        return False
+    if p.parts and p.parts[0] == "tools" or relative == "validation.json":
+        return True
+    name = p.name.lower()
+    document = p.suffix.lower() in (".txt", ".md") or "changelog" in name
+    legal = any(tag in name for tag in ("license", "licence", "copying", "notice", "copyright"))
+    return document and not legal
 
 
 def version_key(s):
@@ -76,6 +91,8 @@ def files_for(addon_id):
         rel = file.relative_to(directory).as_posix()
         if any(p in ("..", ".") for p in PurePosixPath(rel).parts) or rel.startswith("/"):
             raise ValueError("Unsafe override file: " + rel)
+        if excluded_payload(addon_id, rel) or rel in RETIRED.get(addon_id,set()):
+            continue
         data = file.read_bytes()
         if rel.endswith(".xml.gz"):
             # Large generated Kodi layouts are stored compressed in source only.
@@ -112,6 +129,7 @@ def build(addon_id, intended_version):
         # Do not rewrite ZIPs if nothing has changed.
         old_names = set(z.namelist())
         retired = {addon_id+"/"+name for name in RETIRED.get(addon_id,set())}
+        retired |= {name for name in old_names if excluded_payload(addon_id,name.partition("/")[2])}
         modified = (version != old_version or bool(retired & old_names) or any(
             key not in old_names or z.read(key) != value
             for key, value in patches.items()
