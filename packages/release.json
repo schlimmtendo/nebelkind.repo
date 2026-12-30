@@ -3,7 +3,7 @@
   "addons": [
     {
       "id": "plugin.video.nebelflix.hybrid",
-      "version": "2026.12.29.1"
+      "version": "2026.12.30.1"
     },
     {
       "id": "plugin.video.nebelflix.tv",
@@ -15,7 +15,7 @@
     },
     {
       "id": "skin.nebelflix",
-      "version": "0.5.98"
+      "version": "0.6.0"
     }
   ]
 }
