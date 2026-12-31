@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <addons>
-  <addon id="plugin.video.nebelflix.hybrid" version="2026.12.30.1" name="Nebelkind Hybrid" provider-name="Nebelkind">
+  <addon id="plugin.video.nebelflix.hybrid" version="2026.12.31.1" name="Nebelkind Hybrid" provider-name="Nebelkind">
   <requires>
     <import addon="xbmc.python" version="3.0.0" />
     <import addon="script.module.requests" />
@@ -18,7 +18,7 @@
   </extension>
   <extension point="xbmc.service" library="service.py" start="startup" />
   <extension point="xbmc.addon.metadata">
-    <news lang="de_DE">Entdecken integriert: Suchanalyse, Deutschland-Prüfung, nachvollziehbare Relevanz, Folgeanfragen, Suchverlauf, persönliche Empfehlungen und optionale externe Analyse. Serienkompass mit sitzungsbezogener Folgenbegrenzung. Einstellungen und Wiedergabeverläufe bleiben beim Update erhalten.</news>
+    <news lang="de_DE">Entdecken liefert geprüfte Teilergebnisse mit stabiler Auswahl und strukturiert bearbeitbaren Filtern. Profilbezogene Empfehlungsausschlüsse mit Wiederherstellung, getrennte Verfügbarkeitsangaben und bereinigter lokaler Supportbericht. Bestehende Suche, Wiedergaberouten, Einstellungen und Verlauf bleiben erhalten.</news>
     <summary lang="de_DE">Nebelkind Hybrid – Owner: Nebelkind | Modifikation: Xship, MovieScout</summary>
     <summary lang="en_GB">Nebelkind Hybrid – Owner: Nebelkind | Modifikation: Xship, MovieScout</summary>
     <description lang="de">Nebelkind Hybrid ist ein eigenständiges Video-Addon mit Suche, Quellenauswahl und Wiedergabe. Owner: Nebelkind. Modifikation: Xship, MovieScout.</description>
@@ -104,12 +104,12 @@
       </assets>
     </extension>
   </addon>
-  <addon id="skin.nebelflix" version="0.6.0" name="Nebelflix" provider-name="Nebelkind">
+  <addon id="skin.nebelflix" version="0.6.1" name="Nebelflix" provider-name="Nebelkind">
   <requires>
     <import addon="xbmc.gui" version="5.17.0" />
     <import addon="xbmc.python" version="3.0.0" />
     <import addon="plugin.video.multitrailer" />
-    <import addon="plugin.video.nebelflix.hybrid" version="2026.12.30.1" />
+    <import addon="plugin.video.nebelflix.hybrid" version="2026.12.31.1" />
   </requires>
   <extension point="xbmc.gui.skin" debugging="false">
     <res width="1920" height="1080" aspect="16:9" default="true" folder="xml" />
@@ -120,7 +120,7 @@
     <description lang="de_DE">Nebelflix mit modularen Reitern und Widgets, manuellen deutschen Spotlight-Trailern, Weiterschauen, Meine Liste und eigenem Intro. Vollständige Kodi-Systemzugänge ohne Games.</description>
     <platform>all</platform>
     <license>CC BY-SA 4.0, GPL-2.0-or-later</license>
-    <news lang="de_DE">Neuer Bereich Entdecken mit Suchkriterien in eigenen Worten, verifizierten Metadaten, Folgeanfragen und persönlichen Empfehlungen. Widget-Entdeckung für bereits veröffentlichte Inhalte mit Deutschland-Nachweis. Neuer Serienkompass und Mein Filmabend. Vorhandene Menünamen, Quellen, normale Suche und Wiedergabeverläufe bleiben erhalten.</news>
+    <news lang="de_DE">Entdecken mit schrittweise angezeigten Treffern, stabiler Posterauswahl und direkt bearbeitbaren Filtern. Getrennte Angaben zu DE-Veröffentlichung, Anbieterangebot und ungeprüfter Wiedergabequelle. Vorschläge ausblenden/wieder zulassen, weniger Dopplungen in Empfehlungsreihen und lokaler Supportbericht. Persönliche Menüs, Verlauf und Merkliste bleiben erhalten.</news>
     <assets>
       <icon>resources/nebelflix-icon.png</icon>
     </assets>
@@ -131,3 +131,4 @@
   <extension point="xbmc.python.script" library="resources/dispatch.py" />
 </addon>
 </addons>
+
